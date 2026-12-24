@@ -3,13 +3,9 @@
 Target design for the Chiya backend's public REST surface, written for the (future) Android
 frontend. **Status: design reference, not yet implemented** — the solution currently has EF Core
 models and a `DbContext` (`src/Chiya.Api/Models/`, `src/Chiya.Api/Data/ChiyaDbContext.cs`) but no
-controllers. Endpoints below are derived directly from those models plus
-`backend_specs.artifact.md` and `restaurant-app-project-spec.md` §4/§9. Treat this as the contract
-to build against, not a description of running code.
-
-A few endpoints (comments, list-follow/list-like) describe features mentioned in the product spec
-that don't have a backing table yet — those are marked **[Planned]** and listed separately at the
-bottom so the frontend doesn't build against something the backend can't yet serve.
+controllers. Endpoints below are derived from those models plus `restaurant-app-backend-spec.md`
+(the authoritative data-model spec) and `restaurant-app-project-spec.md` §4/§9. Treat this as the
+contract to build against, not a description of running code.
 
 ---
 
@@ -17,17 +13,20 @@ bottom so the frontend doesn't build against something the backend can't yet ser
 
 - **Base URL**: `https://api.chiya.app/v1` (placeholder — not provisioned yet).
 - **Auth**: `Authorization: Bearer <jwt>` on every endpoint except `POST /auth/login/*`. Tokens are
-  issued by the backend after it verifies a Google/Apple OAuth token (ASP.NET Core Identity handles
-  the external login exchange; the client never talks to Google/Apple's user-info endpoints
-  directly for this).
+  issued by the backend after it verifies a Google/Apple OAuth token via ASP.NET Core Identity.
+  The domain `User` row (`Models/User.cs`) deliberately carries no auth fields — only
+  `username`/`fullName`/`profilePicture` — identity/email lives on the separate Identity user.
 - **Content type**: `application/json` both ways.
-- **IDs**: `UUID` strings for Users, Reviews, FoodLists, Follows, Likes. `Places.id` is a **string**
-  — either a Google `place_id` or an internal UUID for OSM/user-submitted places. Never assume
-  Place IDs are UUID-shaped.
-- **Timestamps**: ISO-8601 UTC, e.g. `"2026-08-02T16:00:00Z"`.
+- **IDs**: every entity (`User`, `Place`, `Review`, `Comment`, `Tag`, `FoodList`, `Follow`, `Like`,
+  `PlaceSubmission`, `Report`) has an internal `UUID` primary key. `Place.id` is **always** this
+  internal UUID — it is not the Google `place_id`. The provider's ID (Google `place_id` or an OSM
+  reference) lives separately in `Place.externalId`, which is `null` for user-submitted places.
+  Do not key client-side caches off `externalId`; use `id`.
+- **Timestamps**: ISO-8601 UTC, e.g. `"2026-08-02T16:00:00Z"`. `Review.date` (the visit date) is a
+  plain date, `"2026-08-02"`, distinct from `createdAt`.
 - **Pagination**:
-  - Feed and diary endpoints use cursor pagination: `?cursor=<opaque>&limit=20`, response includes
-    `"nextCursor": "<opaque>" | null`.
+  - Feed, diary, and comment-thread endpoints use cursor pagination: `?cursor=<opaque>&limit=20`,
+    response includes `"nextCursor": "<opaque>" | null`.
   - Search/list endpoints use offset pagination: `?page=1&pageSize=20`, response includes
     `"total"`, `"page"`, `"pageSize"`.
 - **Errors** — a single envelope shape on every non-2xx response:
@@ -39,26 +38,31 @@ bottom so the frontend doesn't build against something the backend can't yet ser
   }
   ```
   Common `error` codes: `UNAUTHORIZED`, `FORBIDDEN` (not the resource owner), `NOT_FOUND`,
-  `VALIDATION_ERROR`, `CONFLICT` (e.g. duplicate follow), `UPSTREAM_ERROR` (Google Places API
-  failure).
-- **Ownership**: any `PUT`/`DELETE` on a Review or FoodList checks the caller's user ID against
-  the resource owner server-side and returns `403 FORBIDDEN` on mismatch — the client should not
-  rely on hiding the edit/delete UI as the actual control.
+  `VALIDATION_ERROR`, `CONFLICT` (e.g. duplicate follow/like, likely-duplicate place submission),
+  `UPSTREAM_ERROR` (Google Places API failure).
+- **Ownership**: any `PUT`/`DELETE` on a Review, Comment, or FoodList checks the caller's user ID
+  against the resource owner server-side and returns `403 FORBIDDEN` on mismatch.
+- **Visibility**: any endpoint listing reviews for a general audience (feed, place detail) filters
+  to `sharePublicly = true` unless the requester follows the author — enforced at the query layer.
+  Commenting on or liking a review the caller can't see (or liking a private list they don't own)
+  returns `404 NOT_FOUND`, the same as reading it.
 
 ### Google Places attribution — read before building any Place-displaying screen
 
-Per Google's Places API terms (see `CLAUDE.md` Non-Obvious Constraints §1–2):
-- Only `id` (place_id) and `geom` may ever be persisted server-side; `geom` is deleted/refreshed
-  after 30 days if not re-synced.
-- `name`, `photos`, `hours`, `googleRating` etc. for `source: "GOOGLE"` places are fetched live on
-  every request that returns them — expect higher latency and occasional `UPSTREAM_ERROR` on these
-  fields specifically.
-- Every response containing Google-sourced place data includes an `attribution` object (see
-  §4.2). The client **must** render the Google attribution mark wherever that data is shown, and
-  if the place is shown on a map, it must be rendered on a Google Map — never composited onto a
-  non-Google map renderer.
-- `source: "OSM"` and `source: "USER_SUBMITTED"` places have no such restriction — all fields are
-  freely stored and returned.
+Per `restaurant-app-backend-spec.md` §3 / `CLAUDE.md` Non-Obvious Constraints:
+- Only `Place.id`, `externalId`, and `geom`(→ `location`) may ever be persisted server-side for
+  `source: "Google"` places; `location` is deleted/refreshed after 30 days if not re-synced
+  (`coordinatesCachedAt`).
+- `name`, `address`, `photos`, `aggregateRating`-adjacent live fields (hours, Google's own rating)
+  for Google-sourced places are fetched live on every request that returns them — expect higher
+  latency and occasional `UPSTREAM_ERROR` on those fields specifically. The `Place` table has
+  columns for `name`/`address`/`photos`, but for `source: "Google"` rows those columns are left
+  unpopulated in the DB — never write Google response data into them "just to have it."
+- Every response containing Google-sourced place data includes an `attribution` object (see §4.2).
+  The client **must** render the Google attribution mark wherever that data is shown, and if the
+  place is shown on a map, it must be a Google Map — never composited onto a non-Google renderer.
+- `source: "Osm"` and `source: "UserSubmitted"` places have no such restriction — all fields are
+  freely stored and returned, including `photos`.
 
 ---
 
@@ -78,7 +82,7 @@ Exchange a Google ID token (obtained client-side via Google Sign-In) for a Chiya
   "accessToken": "eyJhbGciOi...",
   "refreshToken": "8f14e45f...",
   "expiresIn": 3600,
-  "user": { "id": "uuid", "email": "user@example.com", "name": "Anushilan", "isNewUser": false }
+  "user": { "id": "uuid", "username": "anushilan", "fullName": "Anushilan", "isNewUser": false }
 }
 ```
 
@@ -99,94 +103,77 @@ Revokes the current refresh token. **Response `204`**.
 Maps to `Models/User.cs`.
 
 ### `GET /users/me`
-Current authenticated user's full profile.
-
 **Response `200`**
 ```json
 {
   "id": "uuid",
-  "email": "user@example.com",
-  "name": "Anushilan",
-  "avatarUrl": "https://...",
-  "bio": "Foodie from Kathmandu",
-  "createdAt": "2026-01-10T09:00:00Z",
+  "username": "anushilan",
+  "fullName": "Anushilan",
+  "profilePicture": "https://...",
   "stats": {
-    "followersCount": 240,
+    "followerCount": 240,
     "followingCount": 180,
     "visitedCount": 45,
     "avgRatingGiven": 4.1
   }
 }
 ```
+`followerCount`/`followingCount` are the denormalized counters on `User`, kept in sync
+transactionally on `Follow` insert/delete — not a live `COUNT()` per request.
 
 ### `GET /users/{userId}`
-Public profile view of another user. Same shape as above minus `email`.
+Public profile view of another user. Same shape as above, plus `"isFollowedByMe": true`.
 
 ### `PUT /users/me`
-Update own profile. Only the owning user may call this (implicit — scoped to the bearer token).
-
-**Request** (all fields optional)
-```json
-{ "name": "Anushilan G.", "bio": "Updated bio", "avatarUrl": "https://..." }
-```
+**Request** (all optional): `{ "fullName": "Anushilan G.", "profilePicture": "https://..." }`
 **Response `200`**: updated profile, same shape as `GET /users/me`.
 
 ### `GET /users/{userId}/reviews`
-A user's review diary, reverse-chronological. `?cursor=&limit=`.
-
-**Response `200`**
-```json
-{
-  "reviews": [ /* Review objects, §7 */ ],
-  "nextCursor": "opaque-cursor-string"
-}
-```
-If the caller is not the owner, private (`isPublic: false`) reviews are excluded.
+Diary — reverse-chronological by `date`. `?cursor=&limit=`.
+**Response `200`**: `{ "items": [ /* Review objects, §7 */ ], "nextCursor": "..." | null }`.
+Private (`sharePublicly: false`) reviews are excluded unless the caller is the owner or follows them.
 
 ### `GET /users/{userId}/lists`
-A user's food lists. `?page=&pageSize=`.
-
-**Response `200`**
-```json
-{ "lists": [ /* FoodList summary objects, §6 */ ], "total": 8, "page": 1, "pageSize": 20 }
-```
+`?page=&pageSize=`. **Response `200`**: `{ "items": [ /* FoodList summary, §6 */ ], "total", "page", "pageSize" }`.
 
 ---
 
 ## 4. Places
 
-Maps to `Models/Place.cs`. `source` is one of `GOOGLE`, `OSM`, `USER_SUBMITTED`.
+Maps to `Models/Place.cs`. `source` is `Google` | `Osm` | `UserSubmitted`. `status` is
+`Pending` | `Verified` | `Rejected` (replaces the old boolean `isVerified`).
 
 ### 4.1 `GET /places/search`
-Text + optional geo search. Backend checks local DB (OSM/verified/user-submitted rows) first, then
-proxies to Google Places API for additional results, merges, and dedupes by name+proximity before
-returning.
+Text + optional geo search. Checks local DB (OSM/verified/user-submitted rows) first, proxies to
+Google Places API for additional results, dedupes by name+proximity before returning.
 
 **Query params**
 | Param | Type | Required | Notes |
 |---|---|---|---|
 | `q` | string | yes | Free-text query (name, cuisine) |
-| `lat`, `lng` | float | no | Biases/filters results to a location |
+| `lat`, `lng` | float | no | Biases/filters to a location |
 | `radius` | int (meters) | no | Default 3000, used only with `lat`/`lng` |
-| `priceRange` | int 1-4 | no | |
-| `tags` | comma-separated string | no | Matches against review tags aggregated on the place |
+| `category` | string | no | `restaurant`\|`cafe`\|`bar`\|`bakery`\|`streetStall`\|`foodTruck`\|`other` |
+| `priceRange` | string | no | `budget`\|`moderate`\|`expensive`\|`luxury` ($/$$/$$$/$$$$) |
+| `tags` | comma-separated tag IDs | no | Filters against `Tag`-vocabulary cuisine/review tags |
 | `friendsOnly` | bool | no | Restrict to places rated by users the caller follows |
 | `page`, `pageSize` | int | no | Default `1`, `20` |
 
 **Response `200`**
 ```json
 {
-  "places": [
+  "items": [
     {
-      "id": "ChIJN1t_tDeuEmsRUsoyG83frY4",
+      "id": "9c1f6e2a-....-....-....-............",
+      "externalId": "ChIJN1t_tDeuEmsRUsoyG83frY4",
       "name": "Roadhouse Cafe",
-      "category": "Cafe",
+      "category": "cafe",
       "location": { "lat": 27.7172, "lng": 85.3240 },
-      "priceRange": 2,
-      "source": "GOOGLE",
-      "isVerified": true,
+      "priceRange": "moderate",
+      "source": "Google",
+      "status": "verified",
       "aggregateRating": 4.3,
-      "reviewCount": 118,
+      "totalReviews": 118,
       "attribution": { "requiredMark": "Powered by Google", "logoUrl": "https://..." }
     }
   ],
@@ -195,59 +182,57 @@ returning.
   "pageSize": 20
 }
 ```
-`attribution` is present only for entries where `source == "GOOGLE"`; omit the key entirely for
-`OSM`/`USER_SUBMITTED` results — do not send `null`, so the client can treat its presence as the
-"show attribution" signal.
+`attribution` is present only when `source == "Google"`; omitted entirely (not `null`) for
+`Osm`/`UserSubmitted` results.
 
 ### 4.2 `GET /places/{placeId}`
-Full place detail. For `GOOGLE`-sourced places, `name`/`photos`/`hours`/`googleRating` are fetched
-live on every call (not read from the DB) — see the attribution note in §1.
+`placeId` is the internal `Place.id`, not `externalId`. For `source: "Google"` places,
+`name`/`address`/`photos`/`hours` are fetched live on every call — see the attribution note in §1.
 
 **Response `200`**
 ```json
 {
-  "id": "ChIJN1t_tDeuEmsRUsoyG83frY4",
+  "id": "9c1f6e2a-....-....-....-............",
+  "externalId": "ChIJN1t_tDeuEmsRUsoyG83frY4",
   "name": "Roadhouse Cafe",
-  "category": "Cafe",
+  "category": "cafe",
   "location": { "lat": 27.7172, "lng": 85.3240 },
-  "priceRange": 2,
-  "source": "GOOGLE",
-  "isVerified": true,
+  "address": "Thamel, Kathmandu 44600, Nepal",
+  "priceRange": "moderate",
+  "source": "Google",
+  "status": "verified",
   "photos": ["https://...", "https://..."],
   "hours": { "monday": "10:00-22:00", "...": "..." },
-  "googleRating": 4.4,
+  "cuisineTags": [ { "id": "uuid", "label": "Italian" }, { "id": "uuid", "label": "Pizza" } ],
   "aggregateRating": 4.3,
-  "reviewCount": 118,
-  "friendsWhoVisited": [
-    { "userId": "uuid", "name": "Prasanna", "avatarUrl": "https://..." }
-  ],
+  "totalReviews": 118,
+  "friendsWhoVisited": [ { "userId": "uuid", "username": "prasanna", "profilePicture": "https://..." } ],
   "listsFeaturingCount": 12,
   "attribution": { "requiredMark": "Powered by Google", "logoUrl": "https://..." }
 }
 ```
-For `OSM`/`USER_SUBMITTED` places, `photos` come from user-uploaded review photos (object storage),
-`hours`/`googleRating` are omitted, and `attribution` is omitted.
+For `Osm`/`UserSubmitted` places, `photos` are backend-stored (object storage), `hours` is
+omitted, and `attribution` is omitted.
 
 ### `GET /places/{placeId}/reviews`
 Paginated reviews for a place. Same shape as `GET /users/{userId}/reviews`.
 
 ### `GET /places/{placeId}/lists`
-Lists that include this place. `?page=&pageSize=`.
-
-**Response `200`**: `{ "lists": [ /* FoodList summary */ ], "total": ..., "page": ..., "pageSize": ... }`
+Lists featuring this place (`place.id` present in `FoodList.placeIds`). `?page=&pageSize=`.
 
 ### 4.3 `POST /places` — user-submitted place
-Creates a place with `source: "USER_SUBMITTED"`, `isVerified: false`. Server runs the
-name+geo-proximity dedup check (§ CLAUDE.md constraint 4) before insert; if a likely duplicate is
-found it does **not** insert and instead returns the candidate match for client-side confirmation.
+Creates a place with `source: "UserSubmitted"`, `status: "pending"`, and a corresponding
+`PlaceSubmission` row (`submittedBy` = caller). Server runs the name+geo-proximity dedup check
+before insert; on a likely duplicate it does **not** insert and returns the candidate instead.
 
 **Request**
 ```json
 {
   "name": "Momo Corner",
-  "category": "Street Stall",
+  "category": "streetStall",
   "location": { "lat": 27.7000, "lng": 85.3200 },
-  "priceRange": 1
+  "address": "New Road, Kathmandu",
+  "priceRange": "budget"
 }
 ```
 
@@ -256,23 +241,32 @@ found it does **not** insert and instead returns the candidate match for client-
 {
   "id": "generated-uuid",
   "name": "Momo Corner",
-  "category": "Street Stall",
+  "category": "streetStall",
   "location": { "lat": 27.7000, "lng": 85.3200 },
-  "priceRange": 1,
-  "source": "USER_SUBMITTED",
-  "isVerified": false
+  "priceRange": "budget",
+  "source": "UserSubmitted",
+  "status": "pending",
+  "submission": { "id": "submission-uuid", "confirmationsCount": 0 }
 }
 ```
 
-**Response `409 CONFLICT`** (likely duplicate found)
+**Response `409 CONFLICT`**
 ```json
 {
   "error": "CONFLICT",
   "message": "A similar place already exists nearby",
-  "details": {
-    "candidate": { "id": "existing-id", "name": "Momo Corner Thamel", "distanceMeters": 42 }
-  }
+  "details": { "candidate": { "id": "existing-uuid", "name": "Momo Corner Thamel", "distanceMeters": 42 } }
 }
+```
+
+### `POST /places/{placeId}/confirm`
+Records an independent confirmation on a pending `PlaceSubmission` (`Confirmations` array).
+Idempotent per user. The submitter can't confirm their own place (`403`). When `confirmations` reaches the backend-configured threshold, `Place.status`
+and `PlaceSubmission.status` both flip to `verified` automatically.
+
+**Response `200`**
+```json
+{ "placeId": "uuid", "confirmationsCount": 2, "status": "pending" }
 ```
 
 ---
@@ -280,26 +274,23 @@ found it does **not** insert and instead returns the candidate match for client-
 ## 5. Feed
 
 ### `GET /feed`
-Paginated reviews from users the caller follows, reverse-chronological. `?cursor=&limit=`.
+Paginated reviews from users the caller follows, reverse-chronological by `date`. `?cursor=&limit=`.
+Not a stored table — a live query over `Follow` + `Review` (`restaurant-app-backend-spec.md` §5).
 
-**Response `200`**
-```json
-{
-  "reviews": [ /* Review objects, §7 */ ],
-  "nextCursor": "opaque-cursor-string"
-}
-```
+**Response `200`**: `{ "items": [ /* Review objects, §7 */ ], "nextCursor": "..." | null }`.
 
 ---
 
 ## 6. Lists
 
-Maps to `Models/FoodList.cs` + `Models/ListPlace.cs`.
+Maps to `Models/FoodList.cs` (the spec's `List` entity — renamed in the backend to avoid
+colliding with `System.Collections.Generic.List<T>`). `placeIds` is an embedded ordered array,
+not a join table — adding/removing a place rewrites the array server-side.
 
 ### `POST /lists`
 **Request**
 ```json
-{ "name": "Best momo in Kathmandu", "description": "Ongoing hunt for the best momo spot", "coverUrl": "https://..." }
+{ "name": "Best momo in Kathmandu", "description": "Ongoing hunt for the best momo spot", "coverImage": "https://...", "isPublic": true }
 ```
 **Response `201`**: FoodList detail (see below).
 
@@ -308,60 +299,56 @@ Maps to `Models/FoodList.cs` + `Models/ListPlace.cs`.
 ```json
 {
   "id": "uuid",
-  "userId": "uuid",
-  "userName": "Anushilan",
+  "createdBy": { "id": "uuid", "username": "anushilan" },
   "name": "Best momo in Kathmandu",
   "description": "Ongoing hunt for the best momo spot",
-  "coverUrl": "https://...",
-  "placeCount": 6,
+  "coverImage": "https://...",
+  "isPublic": true,
+  "totalLikes": 9,
   "places": [
-    {
-      "placeId": "ChIJ...",
-      "name": "Roadhouse Cafe",
-      "photoUrl": "https://...",
-      "addedAt": "2026-05-01T12:00:00Z"
-    }
+    { "placeId": "uuid", "name": "Roadhouse Cafe", "photoUrl": "https://..." }
   ]
 }
 ```
-"FoodList summary" objects referenced elsewhere in this doc (§3, §4) are the same shape without the
-`places` array.
+Places are returned in the stored array order. "FoodList summary" objects referenced elsewhere in
+this doc (§3, §4) are the same shape without the `places` array, plus a `placeCount` integer.
 
 ### `PUT /lists/{listId}`
-Owner-only. **Request**: any of `name`, `description`, `coverUrl`. **Response `200`**: updated
-FoodList detail.
+Owner-only. **Request**: any of `name`, `description`, `coverImage`, `isPublic`.
+**Response `200`**: updated FoodList detail.
 
 ### `DELETE /lists/{listId}`
 Owner-only. **Response `204`**.
 
 ### `PUT /lists/{listId}/places/{placeId}`
-Add a place to a list (idempotent — re-adding an existing place is a no-op `200`, not an error).
-Owner-only. **Response `200`**: `{ "listId": "uuid", "placeId": "...", "addedAt": "..." }`.
+Appends a place to `placeIds` (idempotent — re-adding is a no-op `200`). Owner-only.
+**Response `200`**: `{ "listId": "uuid", "placeIds": ["uuid", "uuid", "..."] }`.
 
 ### `DELETE /lists/{listId}/places/{placeId}`
-Remove a place from a list. Owner-only. **Response `204`**.
+Removes a place from `placeIds`. Owner-only. **Response `200`**: `{ "listId": "uuid", "placeIds": [...] }`.
 
 ---
 
 ## 7. Reviews
 
-Maps to `Models/Review.cs`. Rating is `numeric(2,1)`, 0.0–5.0.
+Maps to `Models/Review.cs`. `rating` is `numeric(2,1)`, 0.0–5.0. A "visit" (no write-up) is a
+Review with `reviewMessage` empty/null — there is no separate Visit resource.
 
 **Review object** (returned by feed, place-reviews, user-reviews endpoints):
 ```json
 {
   "id": "uuid",
-  "userId": "uuid",
-  "userName": "Anushilan",
-  "userAvatarUrl": "https://...",
-  "placeId": "ChIJN1t_tDeuEmsRUsoyG83frY4",
-  "placeName": "Roadhouse Cafe",
+  "createdBy": { "id": "uuid", "username": "anushilan", "profilePicture": "https://..." },
+  "place": { "id": "uuid", "name": "Roadhouse Cafe" },
   "rating": 4.5,
-  "comment": "Best pizza in town!",
-  "photos": ["https://...", "https://..."],
-  "tags": ["Italian", "Pizza"],
-  "isPublic": true,
-  "likesCount": 12,
+  "date": "2026-08-02",
+  "isARevisit": false,
+  "reviewMessage": "Best pizza in town!",
+  "recommendedItems": "Margherita, garlic bread",
+  "tags": [ { "id": "uuid", "label": "solo-friendly" } ],
+  "sharePublicly": true,
+  "totalLikes": 12,
+  "totalComments": 3,
   "isLikedByMe": true,
   "createdAt": "2026-08-02T16:00:00Z"
 }
@@ -371,62 +358,136 @@ Maps to `Models/Review.cs`. Rating is `numeric(2,1)`, 0.0–5.0.
 **Request**
 ```json
 {
-  "placeId": "ChIJN1t_tDeuEmsRUsoyG83frY4",
+  "placeId": "uuid",
   "rating": 4.5,
-  "comment": "Best pizza in town!",
-  "photos": ["https://..."],
-  "tags": ["Italian", "Pizza"],
-  "isPublic": true
+  "date": "2026-08-02",
+  "isARevisit": false,
+  "reviewMessage": "Best pizza in town!",
+  "recommendedItems": "Margherita, garlic bread",
+  "tagIds": ["uuid"],
+  "sharePublicly": true
 }
 ```
-Server sanitizes `comment` before storage (see CLAUDE.md constraint 5). **Response `201`**: Review
-object.
+Server sanitizes `reviewMessage`/`recommendedItems` before storage. **Response `201`**: Review object.
 
 ### `GET /reviews/{reviewId}`
-**Response `200`**: Review object. `404` if private and caller isn't the owner.
+**Response `200`**: Review object. `404` if private and caller isn't the owner or a follower.
 
 ### `PUT /reviews/{reviewId}`
-Owner-only. Same request fields as `POST /reviews`, all optional. **Response `200`**: updated
-Review object.
+Owner-only. Same request fields as `POST /reviews`, all optional. **Response `200`**: updated Review object.
 
 ### `DELETE /reviews/{reviewId}`
 Owner-only. **Response `204`**.
 
-### `POST /reviews/{reviewId}/like`
-Maps to `Models/Like.cs`. Idempotent. **Response `200`**: `{ "reviewId": "uuid", "likesCount": 13, "isLikedByMe": true }`.
+---
 
-### `DELETE /reviews/{reviewId}/like`
-**Response `200`**: `{ "reviewId": "uuid", "likesCount": 12, "isLikedByMe": false }`.
+## 8. Comments
+
+Maps to `Models/Comment.cs` — its own table so `Review` never holds an unbounded comment array.
+
+### `GET /reviews/{reviewId}/comments`
+`?cursor=&limit=`, ordered by `createdAt`.
+**Response `200`**
+```json
+{
+  "items": [
+    {
+      "id": "uuid",
+      "reviewId": "uuid",
+      "createdBy": { "id": "uuid", "username": "prasanna", "profilePicture": "https://..." },
+      "text": "Agreed, the crust is incredible",
+      "totalLikes": 2,
+      "isLikedByMe": false,
+      "createdAt": "2026-08-02T17:00:00Z"
+    }
+  ],
+  "nextCursor": "..." | null
+}
+```
+
+### `POST /reviews/{reviewId}/comments`
+**Request**: `{ "text": "Agreed, the crust is incredible" }` (sanitized server-side).
+**Response `201`**: Comment object; also increments `Review.totalComments`.
+
+### `PUT /comments/{commentId}`
+Owner-only. **Request**: `{ "text": "..." }`. **Response `200`**: updated Comment object.
+
+### `DELETE /comments/{commentId}`
+Owner-only. **Response `204`**; also decrements `Review.totalComments`.
 
 ---
 
-## 8. Social
+## 9. Likes
+
+Maps to `Models/Like.cs` — a single polymorphic table across every likeable entity
+(`review`/`comment`/`list`/`place`), instead of a per-entity likes endpoint.
+
+### `POST /likes`
+Idempotent per `(userId, targetType, targetId)`.
+**Request**: `{ "targetType": "review", "targetId": "uuid" }`
+**Response `200`**: `{ "targetType": "review", "targetId": "uuid", "totalLikes": 13, "isLikedByMe": true }`
+Also increments the denormalized counter on the target (`Review.totalLikes`, `Comment.totalLikes`,
+or `FoodList.totalLikes`; `Place` has no counter field, so place likes surface only via a
+`GET /likes?targetType=place` style query, not a displayed count).
+
+### `DELETE /likes`
+**Request** (query or body): `{ "targetType": "review", "targetId": "uuid" }`
+**Response `200`**: same shape as `POST /likes` with `isLikedByMe: false` and the decremented count.
+
+---
+
+## 10. Social
 
 Maps to `Models/Follow.cs`.
 
 ### `POST /social/follow/{userId}`
-Idempotent. **Response `200`**: `{ "followerId": "uuid", "followedId": "uuid", "isFollowing": true }`.
+Idempotent. Increments `User.followerCount` (target) / `followingCount` (caller) transactionally.
+**Response `200`**: `{ "followerId": "uuid", "followingId": "uuid", "isFollowing": true }`.
 
 ### `DELETE /social/follow/{userId}`
-**Response `200`**: `{ "followerId": "uuid", "followedId": "uuid", "isFollowing": false }`.
+**Response `200`**: `{ "followerId": "uuid", "followingId": "uuid", "isFollowing": false }`.
 
 ### `GET /users/{userId}/followers`
-`?page=&pageSize=`. **Response `200`**: `{ "users": [ { "id", "name", "avatarUrl", "isFollowedByMe" } ], "total", "page", "pageSize" }`.
+`?page=&pageSize=`. **Response `200`**: `{ "items": [ { "id", "username", "profilePicture", "isFollowedByMe" } ], "total", "page", "pageSize" }`.
 
 ### `GET /users/{userId}/following`
 Same shape as `/followers`.
 
 ---
 
-## 9. [Planned] Not yet backed by a database table
+## 11. Tags
 
-These appear in the product spec (`restaurant-app-project-spec.md` §4.4, §4.3) and in the sample
-Review JSON in `backend_specs.artifact.md` §3 (`commentsCount`), but there is no `Comments` or
-`List_Follows`/`List_Likes` table in the current schema (`backend_specs.artifact.md` §2,
-`ChiyaDbContext.cs`). Don't build frontend screens against these until a schema + migration exists.
+Maps to `Models/Tag.cs` — a small, backend-managed reference vocabulary (seeded at launch, not
+user-generated). The client fetches this once (or on a long cache) to render selectable chips.
 
-- **Comments on reviews** — `POST /reviews/{reviewId}/comments`, `GET /reviews/{reviewId}/comments`.
-  The Review object's `commentsCount` field should be treated as reserved/always-`0` until this
-  lands.
-- **List follow/like** — `POST /lists/{listId}/follow`, `POST /lists/{listId}/like` (spec: "Lists
-  are followable/likeable, similar to Letterboxd lists").
+### `GET /tags`
+**Query params**: `category` (`dietary`\|`ambiance`\|`occasion`\|`cuisine`, optional),
+`appliesTo` (`review`\|`place`\|`both`, optional).
+**Response `200`**
+```json
+{
+  "tags": [
+    { "id": "uuid", "label": "solo-friendly", "category": "ambiance", "appliesTo": "review" },
+    { "id": "uuid", "label": "Italian", "category": "cuisine", "appliesTo": "place" }
+  ]
+}
+```
+No create/update/delete endpoints exposed to clients — tag vocabulary changes go through an
+internal admin process.
+
+---
+
+## 12. Reports
+
+Maps to `Models/Report.cs` — moderation flagging for review/comment/place/user content.
+
+### `POST /reports`
+**Request**
+```json
+{ "targetType": "review", "targetId": "uuid", "reason": "defamatory", "details": "Optional free text" }
+```
+**Response `201`**: `{ "id": "uuid", "status": "pending", "createdAt": "..." }`.
+
+There is no public `GET /reports` — the moderation queue (`status = pending`, sorted by
+`createdAt`) is an internal admin tool, not part of the client-facing API
+(`restaurant-app-backend-spec.md` §4.10).

@@ -55,6 +55,12 @@ dotnet user-secrets init
 dotnet user-secrets set "ConnectionStrings:ChiyaDb" "Host=localhost;Port=5432;Database=chiya;Username=chiya;Password=<yours>"
 ```
 
+Then set a JWT signing key. The API can't issue or check tokens without one, and it is deliberately not in `appsettings.json`:
+```bash
+cd src/Chiya.Api
+dotnet user-secrets set "Jwt:SigningKey" "$(openssl rand -base64 48 | tr -d '\n')"
+```
+
 ### 4. Install the EF Core CLI tool (needed for migrations)
 
 ```bash
@@ -116,6 +122,10 @@ From Rider: open `Chiya.sln`, pick the **http** (or **https**) launch profile ne
 curl http://localhost:5258/openapi/v1.json
 ```
 A `200 OK` with an OpenAPI JSON body (empty `paths` until controllers exist) means the app booted correctly.
+
+Or open the interactive Swagger UI in a browser: http://localhost:5258/swagger — same document, rendered
+with a "Try it out" console per endpoint. Both are Development-only (gated alongside `MapOpenApi` in
+`Program.cs`); neither is exposed in Production.
 
 ---
 
